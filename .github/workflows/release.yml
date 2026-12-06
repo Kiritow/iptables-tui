@@ -1,0 +1,75 @@
+name: Release
+
+# Pushing a tag such as v0.0.3 builds static Linux binaries and publishes them
+# as a GitHub release. Tags with a suffix (v0.1.0-rc1) become pre-releases.
+# "Run workflow" in the Actions tab can (re)build a tag that already exists.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and release, e.g. v0.0.2"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Test
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build
+        run: |
+          mkdir -p dist
+          # name GOARCH GOARM
+          while read -r name arch arm; do
+            [ "$arm" = - ] && arm=
+            echo "building $TAG for $name"
+            dir="iptables-tui-$TAG-linux-$name"
+            mkdir -p "build/$dir"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOARM="$arm" \
+              go build -trimpath -ldflags "-s -w -X main.version=$TAG" \
+              -o "build/$dir/iptables-tui" .
+            cp LICENSE README.md "build/$dir/"
+            tar -C build -czf "dist/$dir.tar.gz" "$dir"
+          done <<'EOF'
+          amd64   amd64   -
+          386     386     -
+          arm64   arm64   -
+          armv7   arm     7
+          armv6   arm     6
+          riscv64 riscv64 -
+          EOF
+          # The runner is amd64, so that binary can confirm the version stamp.
+          ./build/iptables-tui-$TAG-linux-amd64/iptables-tui -version
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          ls -l dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            flags=()
+            [[ "$TAG" == *-* ]] && flags+=(--prerelease)
+            gh release create "$TAG" dist/* --verify-tag --generate-notes --title "$TAG" "${flags[@]}"
+          fi
